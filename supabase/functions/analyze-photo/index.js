@@ -1,50 +1,16 @@
 import { createClient } from 'jsr:@supabase/supabase-js@2';
+import { normalizeAnalysis } from './analysis.js';
+import { PROMPT } from './prompt.js';
 
-const MODEL = Deno.env.get('GEMINI_MODEL') || 'gemini-2.5-flash';
+const MODEL = Deno.env.get('GEMINI_MODEL') || 'gemini-3.5-flash-lite';
 const MAX_IMAGE_SIZE = 10 * 1024 * 1024;
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
-
-const PROMPT = `You are the waste analyst for CleanLoop, a community waste-management app in Lagos, Nigeria.
-Analyze one photo of household or street waste. Return ONLY a JSON object with this exact shape:
-{
-  "category": "household_mixed",
-  "composition": [{ "material": "organic_food", "percent": 60 }],
-  "volume_rice_bags": 2,
-  "confidence": 0.85,
-  "hazards": ["rodent_risk"],
-  "safety_notes": "A short, plain-English safety note.",
-  "summary": "A short description of the visible waste.",
-  "recommended_actions": ["pool_pickup"]
-}
-
-Categories: household_mixed, organic, recyclables, construction, electronic, hazardous.
-Materials: organic_food, organic_garden, plastic_bottles, plastic_bags, paper_cardboard, metal, glass, textile, electronic, construction_rubble, sanitary, other.
-Hazards: rodent_risk, drain_blockage_risk, fire_risk, sharp_objects, chemical_hazard, none.
-Actions: pool_pickup, recycler_match, compost_guide, report_authority.
-Estimate visible materials by volume; percentages must sum to 100. One rice bag is about 40 litres.
-Only describe what is visible. If the photo is unclear, too dark, or does not show waste, return confidence below 0.5, an empty composition, hazards ["none"], no actions, and explain why in summary.`;
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
-
-const CATEGORIES = new Set([
-  'household_mixed', 'organic', 'recyclables', 'construction', 'electronic', 'hazardous',
-]);
-const MATERIALS = new Set([
-  'organic_food', 'organic_garden', 'plastic_bottles', 'plastic_bags',
-  'paper_cardboard', 'metal', 'glass', 'textile', 'electronic',
-  'construction_rubble', 'sanitary', 'other',
-]);
-const HAZARDS = new Set([
-  'rodent_risk', 'drain_blockage_risk', 'fire_risk', 'sharp_objects',
-  'chemical_hazard', 'none',
-]);
-const ACTIONS = new Set([
-  'pool_pickup', 'recycler_match', 'compost_guide', 'report_authority',
-]);
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -66,70 +32,6 @@ function toBase64(buffer) {
     binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
   }
   return btoa(binary);
-}
-
-function normalizeComposition(items) {
-  if (!Array.isArray(items)) throw new Error('Analysis composition must be an array.');
-
-  const totals = new Map();
-  for (const item of items) {
-    if (!item || !MATERIALS.has(item.material)) continue;
-    const percent = clampNumber(item.percent, 0, 100);
-    if (percent > 0) totals.set(item.material, (totals.get(item.material) || 0) + percent);
-  }
-
-  const sum = [...totals.values()].reduce((total, value) => total + value, 0);
-  if (!sum) return [];
-
-  const scaled = [...totals.entries()].map(([material, value]) => {
-    const exact = (value / sum) * 100;
-    return { material, percent: Math.floor(exact), fraction: exact % 1 };
-  });
-  let remainder = 100 - scaled.reduce((total, item) => total + item.percent, 0);
-  scaled.sort((left, right) => right.fraction - left.fraction);
-  for (let index = 0; index < remainder; index += 1) {
-    scaled[index % scaled.length].percent += 1;
-  }
-  return scaled
-    .filter((item) => item.percent > 0)
-    .map(({ material, percent }) => ({ material, percent }));
-}
-
-function normalizeAnalysis(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('The analysis provider returned invalid JSON.');
-  }
-
-  const confidence = clampNumber(raw.confidence, 0, 1);
-  if (confidence === null) throw new Error('The analysis provider returned an invalid confidence score.');
-  if (!CATEGORIES.has(raw.category)) throw new Error('The analysis provider returned an invalid category.');
-
-  const composition = normalizeComposition(raw.composition);
-  if (!composition.length && confidence >= 0.5) {
-    throw new Error('The analysis provider returned no material estimates for a confident result.');
-  }
-
-  const inputHazards = Array.isArray(raw.hazards) ? raw.hazards.filter((value) => HAZARDS.has(value)) : [];
-  const hazards = inputHazards.includes('none')
-    ? ['none']
-    : [...new Set(inputHazards)];
-  const recommendedActions = Array.isArray(raw.recommended_actions)
-    ? [...new Set(raw.recommended_actions.filter((value) => ACTIONS.has(value)))]
-    : [];
-  const volume = clampNumber(raw.volume_rice_bags, 0, 999);
-
-  if (volume === null) throw new Error('The analysis provider returned an invalid volume estimate.');
-
-  return {
-    category: raw.category,
-    composition,
-    volume_rice_bags: Math.round(volume * 100) / 100,
-    confidence,
-    hazards: hazards.length ? hazards : ['none'],
-    summary: typeof raw.summary === 'string' ? raw.summary.trim().slice(0, 200) : '',
-    safety_notes: typeof raw.safety_notes === 'string' ? raw.safety_notes.trim().slice(0, 200) : '',
-    recommended_actions: recommendedActions,
-  };
 }
 
 async function removeUploadedPhoto(admin, photoPath) {

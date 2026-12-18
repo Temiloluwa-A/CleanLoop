@@ -14,6 +14,8 @@ dist-ssr
 .env
 .env.*
 !.env.example
+spike-photos/
+spike-results.json
 
 # Editor directories and files
 .vscode/*
