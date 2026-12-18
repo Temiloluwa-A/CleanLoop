@@ -1,0 +1,4 @@
+project_id = "cleanloop"
+
+[functions.analyze-photo]
+verify_jwt = true
