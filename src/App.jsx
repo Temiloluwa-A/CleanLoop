@@ -12,13 +12,46 @@ const ACTION_LABELS = {
   report_authority: 'Report a hazard',
 };
 
+const SERVICE_SEARCHES = {
+  collection: 'waste collection service',
+  recycling: 'recycling center',
+  disposal: 'waste disposal site',
+};
+
+const NIGERIAN_STATES = [
+  'Abia', 'Adamawa', 'Akwa Ibom', 'Anambra', 'Bauchi', 'Bayelsa', 'Benue',
+  'Borno', 'Cross River', 'Delta', 'Ebonyi', 'Edo', 'Ekiti', 'Enugu',
+  'Federal Capital Territory', 'Gombe', 'Imo', 'Jigawa', 'Kaduna', 'Kano',
+  'Katsina', 'Kebbi', 'Kogi', 'Kwara', 'Lagos', 'Nasarawa', 'Niger',
+  'Ogun', 'Ondo', 'Osun', 'Oyo', 'Plateau', 'Rivers', 'Sokoto', 'Taraba',
+  'Yobe', 'Zamfara',
+];
+
+const OSOGBO_RECYCLER = {
+  name: 'Dipson Plastics and Recycling Plant Limited',
+  address: 'Kilometer 2, Ring Road, West Bypass, Osogbo, Osun State',
+  phone: '+234 803 366 5913',
+  website: 'https://dipsonplastics.com.ng/',
+};
+
 async function getRecentAnalyses(userId) {
   const { data, error } = await supabase
     .from('analyses')
-    .select('id, created_at, category, composition, volume_rice_bags, confidence, hazards, summary, safety_notes, recommended_actions')
+    .select('id, photo_id, created_at, category, composition, volume_rice_bags, confidence, hazards, summary, safety_notes, recommended_actions')
     .eq('user_id', userId)
     .order('created_at', { ascending: false })
     .limit(5);
+
+  if (error) throw error;
+  return data || [];
+}
+
+async function getCommunityReports() {
+  const { data, error } = await supabase
+    .from('waste_reports')
+    .select('id, reporter_id, analysis_id, category, summary, hazards, state, location_label, lat, lng, status, created_at, resolved_at')
+    .order('created_at', { ascending: false })
+    .limit(30);
 
   if (error) throw error;
   return data || [];
@@ -79,6 +112,19 @@ function App() {
   const [error, setError] = useState('');
   const [historyError, setHistoryError] = useState('');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [communityReports, setCommunityReports] = useState([]);
+  const [communityReportsLoadedUserId, setCommunityReportsLoadedUserId] = useState(null);
+  const [communityReportsError, setCommunityReportsError] = useState('');
+  const [reportingAnalysisId, setReportingAnalysisId] = useState(null);
+  const [reportSubmissionError, setReportSubmissionError] = useState('');
+  const [reportSubmissionNotice, setReportSubmissionNotice] = useState('');
+  const [resolvingReportId, setResolvingReportId] = useState(null);
+  const [serviceLocation, setServiceLocation] = useState('');
+  const [serviceType, setServiceType] = useState('collection');
+  const [locationError, setLocationError] = useState('');
+  const isLoadingReports = Boolean(
+    session?.user?.id && communityReportsLoadedUserId !== session.user.id,
+  );
   const isLoadingHistory = Boolean(session?.user?.id && historyLoadedUserId !== session.user.id);
 
   useEffect(() => {
@@ -90,6 +136,8 @@ function App() {
       setSession(nextSession);
       if (event === 'SIGNED_IN' || event === 'SIGNED_OUT') {
         setRecentAnalyses([]);
+        setCommunityReports([]);
+        setCommunityReportsLoadedUserId(null);
         setHistoryLoadedUserId(null);
         setHistoryError('');
       }
@@ -143,6 +191,30 @@ function App() {
     };
   }, [session?.user?.id]);
 
+  useEffect(() => {
+    if (!session?.user?.id) return undefined;
+
+    let active = true;
+    getCommunityReports()
+      .then((rows) => {
+        if (active) {
+          setCommunityReports(rows);
+          setCommunityReportsError('');
+          setCommunityReportsLoadedUserId(session.user.id);
+        }
+      })
+      .catch((loadError) => {
+        if (active) {
+          setCommunityReportsError(loadError.message || 'Could not load community reports.');
+          setCommunityReportsLoadedUserId(session.user.id);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [session?.user?.id]);
+
   async function submitAuth(event) {
     event.preventDefault();
     setAuthError('');
@@ -168,6 +240,8 @@ function App() {
   function chooseFile(nextFile) {
     setError('');
     setAnalysis(null);
+    setReportSubmissionError('');
+    setReportSubmissionNotice('');
     setPreviewUrl('');
     if (previewReaderRef.current?.readyState === 1) previewReaderRef.current.abort();
     previewReaderRef.current = null;
@@ -210,6 +284,8 @@ function App() {
     if (!file || !session?.user || isAnalyzing) return;
 
     setError('');
+    setReportSubmissionError('');
+    setReportSubmissionNotice('');
     setAnalysis(null);
     setIsAnalyzing(true);
 
@@ -234,7 +310,12 @@ function App() {
         throw new Error(data?.error || 'The analysis service returned an invalid response.');
       }
 
-      setAnalysis({ ...data.analysis, id: data.analysisId, created_at: new Date().toISOString() });
+      setAnalysis({
+        ...data.analysis,
+        id: data.analysisId,
+        photo_id: data.photoId,
+        created_at: new Date().toISOString(),
+      });
       setFile(null);
       setRecentAnalyses(await getRecentAnalyses(session.user.id));
       setHistoryLoadedUserId(session.user.id);
@@ -255,6 +336,97 @@ function App() {
     setRecentAnalyses([]);
     setHistoryLoadedUserId(null);
   }
+
+  async function submitWasteReport({ analysis: reportedAnalysis, locationLabel, state, lat, lng }) {
+    if (!session?.user?.id || !reportedAnalysis?.id || !reportedAnalysis.photo_id) {
+      throw new Error('Analyze a photo before reporting it to the community.');
+    }
+
+    setReportingAnalysisId(reportedAnalysis.id);
+    setReportSubmissionError('');
+    setReportSubmissionNotice('');
+    let reportSaved = false;
+    try {
+      const { error: insertError } = await supabase
+        .from('waste_reports')
+        .insert({
+          reporter_id: session.user.id,
+          analysis_id: reportedAnalysis.id,
+          photo_id: reportedAnalysis.photo_id,
+          category: reportedAnalysis.category,
+          summary: reportedAnalysis.summary || '',
+          hazards: reportedAnalysis.hazards || [],
+          state,
+          location_label: locationLabel,
+          lat,
+          lng,
+        });
+
+      if (insertError) throw insertError;
+      reportSaved = true;
+      setReportSubmissionNotice('Your report is now visible on the community board.');
+    } catch (submitError) {
+      setReportSubmissionError(submitError.message || 'Could not submit this community report.');
+    } finally {
+      setReportingAnalysisId(null);
+    }
+
+    if (reportSaved) {
+      try {
+        setCommunityReports(await getCommunityReports());
+        setCommunityReportsError('');
+        setCommunityReportsLoadedUserId(session.user.id);
+      } catch (loadError) {
+        setCommunityReportsError(loadError.message || 'Your report was saved, but the community board could not refresh.');
+      }
+    }
+  }
+
+  async function markReportResolved(reportId) {
+    setResolvingReportId(reportId);
+    setCommunityReportsError('');
+    try {
+      const { error: updateError } = await supabase
+        .from('waste_reports')
+        .update({ status: 'resolved', resolved_at: new Date().toISOString() })
+        .eq('id', reportId)
+        .eq('reporter_id', session.user.id);
+
+      if (updateError) throw updateError;
+      setCommunityReports(await getCommunityReports());
+    } catch (updateError) {
+      setCommunityReportsError(updateError.message || 'Could not update the report status.');
+    } finally {
+      setResolvingReportId(null);
+    }
+  }
+
+  function useCurrentLocation() {
+    setLocationError('');
+    if (!navigator.geolocation) {
+      setLocationError('Location access is not available in this browser. Enter your town or area instead.');
+      return;
+    }
+
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => {
+        setServiceLocation(`${coords.latitude}, ${coords.longitude}`);
+      },
+      (locationIssue) => {
+        setLocationError(
+          locationIssue.code === 1
+            ? 'Location permission was denied. Enter your town or area instead.'
+            : 'Could not get your location. Enter your town or area instead.',
+        );
+      },
+      { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 },
+    );
+  }
+
+  const mapsSearchUrl = serviceLocation.trim()
+    ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${SERVICE_SEARCHES[serviceType]} near ${serviceLocation.trim()}`)}`
+    : '';
+  const showOsogboRecycler = /\bosogbo\b/i.test(serviceLocation);
 
   if (!isSupabaseConfigured) {
     return (
@@ -361,7 +533,15 @@ function App() {
 
           <section className="result-card" aria-live="polite" aria-label="Photo analysis">
             {analysis ? (
-              <AnalysisResult analysis={analysis} />
+              <AnalysisResult
+                key={analysis.id}
+                analysis={analysis}
+                onCreateReport={submitWasteReport}
+                isSubmittingReport={reportingAnalysisId === analysis.id}
+                alreadyReported={communityReports.some((report) => report.analysis_id === analysis.id)}
+                reportError={reportSubmissionError}
+                reportNotice={reportSubmissionNotice}
+              />
             ) : (
               <div className="empty-result">
                 <span className="step-number">02</span>
@@ -371,6 +551,81 @@ function App() {
               </div>
             )}
           </section>
+        </section>
+
+        <CommunityReports
+          reports={communityReports}
+          currentUserId={session.user.id}
+          isLoading={isLoadingReports}
+          error={communityReportsError}
+          resolvingReportId={resolvingReportId}
+          onResolve={markReportResolved}
+        />
+
+        <section className="provider-section" aria-labelledby="provider-title">
+          <div className="section-title">
+            <div>
+              <p className="eyebrow">YOUR NEXT STEP</p>
+              <h2 id="provider-title">Find a waste service</h2>
+            </div>
+          </div>
+          <div className="provider-card">
+            <p className="provider-copy">
+              Search for collection, recycling, or disposal options near any location in Nigeria.
+              Maps results are external listings, not CleanLoop-verified providers.
+            </p>
+            <div className="provider-controls">
+              <label>
+                <span>Your town, area, or coordinates</span>
+                <input
+                  type="text"
+                  value={serviceLocation}
+                  onChange={(event) => {
+                    setServiceLocation(event.target.value);
+                    setLocationError('');
+                  }}
+                  placeholder="e.g. Osogbo, Osun"
+                />
+              </label>
+              <label>
+                <span>Service needed</span>
+                <select value={serviceType} onChange={(event) => setServiceType(event.target.value)}>
+                  <option value="collection">Waste collection</option>
+                  <option value="recycling">Recycling</option>
+                  <option value="disposal">Disposal site</option>
+                </select>
+              </label>
+            </div>
+            <div className="provider-actions">
+              <button className="secondary-button" type="button" onClick={useCurrentLocation}>
+                Use my location
+              </button>
+              <button
+                className="primary-button provider-search-button"
+                type="button"
+                disabled={!mapsSearchUrl}
+                onClick={() => window.open(mapsSearchUrl, '_blank', 'noopener,noreferrer')}
+              >
+                Search Google Maps
+              </button>
+            </div>
+            {locationError && <p className="error-message" role="alert">{locationError}</p>}
+
+            {showOsogboRecycler && (
+              <article className="local-provider">
+                <p className="eyebrow">PUBLIC OSOGBO RECYCLING CONTACT</p>
+                <h3>{OSOGBO_RECYCLER.name}</h3>
+                <p>{OSOGBO_RECYCLER.address}</p>
+                <a href={`tel:${OSOGBO_RECYCLER.phone.replace(/[^\d+]/g, '')}`}>{OSOGBO_RECYCLER.phone}</a>
+                <p className="provider-disclaimer">
+                  Listed on the company website as a plastics and recycling plant. Call first to confirm
+                  whether it accepts household waste or offers public drop-off; CleanLoop has not verified
+                  intake, collection coverage, or current availability.
+                </p>
+                <a href={OSOGBO_RECYCLER.website} target="_blank" rel="noreferrer">Company website</a>
+              </article>
+            )}
+          </div>
         </section>
 
         <section className="history-section">
@@ -398,10 +653,53 @@ function App() {
   );
 }
 
-function AnalysisResult({ analysis }) {
+function AnalysisResult({
+  analysis,
+  onCreateReport,
+  isSubmittingReport,
+  alreadyReported,
+  reportError,
+  reportNotice,
+}) {
+  const [locationLabel, setLocationLabel] = useState('');
+  const [reportState, setReportState] = useState('');
+  const [coordinates, setCoordinates] = useState(null);
+  const [reportLocationError, setReportLocationError] = useState('');
   const composition = Array.isArray(analysis.composition) ? analysis.composition : [];
   const hazards = Array.isArray(analysis.hazards) ? analysis.hazards.filter((hazard) => hazard !== 'none') : [];
   const actions = Array.isArray(analysis.recommended_actions) ? analysis.recommended_actions : [];
+
+  function useLocationForReport() {
+    setReportLocationError('');
+    if (!navigator.geolocation) {
+      setReportLocationError('Location access is unavailable. Enter your street or area instead.');
+      return;
+    }
+
+    navigator.geolocation.getCurrentPosition(
+      ({ coords: currentCoordinates }) => {
+        const nextCoordinates = {
+          lat: currentCoordinates.latitude,
+          lng: currentCoordinates.longitude,
+        };
+        setCoordinates(nextCoordinates);
+        setLocationLabel(`${nextCoordinates.lat.toFixed(5)}, ${nextCoordinates.lng.toFixed(5)}`);
+      },
+      () => setReportLocationError('Could not access your location. Enter your street or area instead.'),
+      { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 },
+    );
+  }
+
+  function submitReport(event) {
+    event.preventDefault();
+    onCreateReport({
+      analysis,
+      locationLabel: locationLabel.trim(),
+      state: reportState,
+      lat: coordinates?.lat ?? null,
+      lng: coordinates?.lng ?? null,
+    });
+  }
 
   return (
     <div className="analysis-content">
@@ -438,7 +736,163 @@ function AnalysisResult({ analysis }) {
         </div>
       )}
       <p className="disclaimer">Visual estimate only. Confirm the pile in person before making collection or safety decisions.</p>
+      {analysis.photo_id && (
+        <form className="report-form" onSubmit={submitReport}>
+          <h3>Report this pile to your community</h3>
+          <p>Share its location and waste summary so other signed-in CleanLoop users can see and follow up.</p>
+          <label htmlFor={`report-location-${analysis.id}`}>Street, area, community, or GPS coordinates</label>
+          <input
+            id={`report-location-${analysis.id}`}
+            value={locationLabel}
+            onChange={(event) => {
+              setLocationLabel(event.target.value);
+              setCoordinates(null);
+              setReportLocationError('');
+            }}
+            placeholder="e.g. Oke-Fia, Osogbo"
+            minLength={2}
+            maxLength={160}
+            required
+            disabled={isSubmittingReport || alreadyReported}
+          />
+          <label htmlFor={`report-state-${analysis.id}`}>State or territory</label>
+          <select
+            id={`report-state-${analysis.id}`}
+            value={reportState}
+            onChange={(event) => setReportState(event.target.value)}
+            required
+            disabled={isSubmittingReport || alreadyReported}
+          >
+            <option value="">Select a state or territory</option>
+            {NIGERIAN_STATES.map((state) => <option key={state} value={state}>{state}</option>)}
+          </select>
+          <div className="report-actions">
+            <button
+              className="secondary-button"
+              type="button"
+              onClick={useLocationForReport}
+              disabled={isSubmittingReport || alreadyReported}
+            >
+              Attach my location
+            </button>
+            <button
+              className="primary-button"
+              type="submit"
+              disabled={isSubmittingReport || alreadyReported || locationLabel.trim().length < 2 || !reportState}
+            >
+              {isSubmittingReport ? 'Sharing report...' : alreadyReported ? 'Already reported' : 'Share community report'}
+            </button>
+          </div>
+          <p className="report-privacy-note">Your report shares the entered area or GPS coordinates and AI summary. The photo itself stays private.</p>
+          {reportLocationError && <p className="error-message" role="alert">{reportLocationError}</p>}
+          {reportError && <p className="error-message" role="alert">{reportError}</p>}
+          {reportNotice && <p className="notice-message" role="status">{reportNotice}</p>}
+        </form>
+      )}
     </div>
+  );
+}
+
+function CommunityReports({
+  reports,
+  currentUserId,
+  isLoading,
+  error,
+  resolvingReportId,
+  onResolve,
+}) {
+  const [areaFilter, setAreaFilter] = useState('');
+  const [stateFilter, setStateFilter] = useState('');
+  const filteredReports = reports.filter((report) =>
+    report.location_label.toLowerCase().includes(areaFilter.trim().toLowerCase())
+    && (!stateFilter || report.state === stateFilter),
+  );
+  const openCount = reports.filter((report) =>
+    report.status === 'open' && (!stateFilter || report.state === stateFilter),
+  ).length;
+
+  return (
+    <section className="community-section" aria-labelledby="community-title">
+      <div className="section-title">
+        <div>
+          <p className="eyebrow">FROM HOUSEHOLDS TO STREETS</p>
+          <h2 id="community-title">Community waste reports</h2>
+        </div>
+        <span className="history-count">{openCount} open</span>
+      </div>
+      <div className="community-card">
+        <p className="provider-copy">
+          Reports are shared with signed-in CleanLoop users. The original photo remains private;
+          area, AI summary, and any attached coordinates appear here.
+        </p>
+        <div className="report-filters">
+          <label className="report-filter">
+            <span>Filter by state</span>
+            <select value={stateFilter} onChange={(event) => setStateFilter(event.target.value)}>
+              <option value="">All states and territories</option>
+              {NIGERIAN_STATES.map((state) => <option key={state} value={state}>{state}</option>)}
+            </select>
+          </label>
+          <label className="report-filter">
+            <span>Filter by community or area</span>
+            <input
+              value={areaFilter}
+              onChange={(event) => setAreaFilter(event.target.value)}
+              placeholder="Search reports by location"
+            />
+          </label>
+        </div>
+        {isLoading ? <p className="muted">Loading community reports...</p>
+          : error ? <p className="error-message" role="alert">{error}</p>
+            : filteredReports.length ? (
+              <div className="community-list">
+                {filteredReports.map((report) => {
+                  const mapQuery = report.lat !== null && report.lng !== null
+                    ? `${report.lat},${report.lng}`
+                    : `${report.location_label}, ${report.state}, Nigeria`;
+                  const mapUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(mapQuery)}`;
+                  const pickupUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`waste collection service near ${mapQuery}`)}`;
+                  const reportHazards = Array.isArray(report.hazards)
+                    ? report.hazards.filter((hazard) => hazard !== 'none')
+                    : [];
+
+                  return (
+                    <article className="community-report" key={report.id}>
+                      <div className="community-report-heading">
+                        <div>
+                          <span className="history-category">{formatCategory(report.category)}</span>
+                          <h3>{report.location_label}, {report.state}</h3>
+                        </div>
+                        <span className={`report-status ${report.status}`}>
+                          {report.status === 'resolved' ? 'Marked handled' : 'Open'}
+                        </span>
+                      </div>
+                      <p>{report.summary || 'Waste pile reported by a community member.'}</p>
+                      {reportHazards.length > 0 && (
+                        <p className="report-hazards">Possible hazards: {reportHazards.map(formatCategory).join(', ')}</p>
+                      )}
+                      <div className="community-report-footer">
+                        <time>{formatDate(report.created_at)}</time>
+                        <a href={mapUrl} target="_blank" rel="noreferrer">View location</a>
+                        <a href={pickupUrl} target="_blank" rel="noreferrer">Find collection nearby</a>
+                        {report.reporter_id === currentUserId && report.status === 'open' && (
+                          <button
+                            className="text-button"
+                            type="button"
+                            onClick={() => onResolve(report.id)}
+                            disabled={resolvingReportId === report.id}
+                          >
+                            {resolvingReportId === report.id ? 'Updating...' : 'Mark handled'}
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            ) : <p className="muted">{areaFilter ? 'No reports match that area.' : 'No reports yet. Analyze a pile and share its location to start your community board.'}</p>}
+      </div>
+    </section>
   );
 }
 
