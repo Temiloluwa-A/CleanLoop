@@ -1046,6 +1046,71 @@
   }
 }
 
+.fresh-camera-button {
+  width: 100%;
+  margin-top: 12px;
+}
+
+.camera-capture {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.camera-capture video {
+  width: 100%;
+  max-height: 420px;
+  aspect-ratio: 4 / 3;
+  border: 1px solid #31506e;
+  border-radius: 12px;
+  background: #07111f;
+  object-fit: cover;
+}
+
+.camera-capture-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.camera-capture-actions button {
+  width: auto;
+  min-width: 120px;
+  margin-top: 0;
+}
+
+.report-freshness-note {
+  margin-top: 20px;
+  padding: 16px;
+  border: 1px solid #244663;
+  border-radius: 14px;
+  background: #0e2940;
+}
+
+.report-freshness-note h3 {
+  margin: 0 0 8px;
+  color: #edf5ff;
+  font-family: "Space Grotesk", Inter, sans-serif;
+  font-size: 15px;
+}
+
+.report-freshness-note p {
+  margin: 0;
+  color: #a9bad0;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+@media (max-width: 760px) {
+  .camera-capture-actions {
+    flex-direction: column;
+  }
+
+  .camera-capture-actions button {
+    width: 100%;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

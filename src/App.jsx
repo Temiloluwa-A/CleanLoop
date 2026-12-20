@@ -106,7 +106,11 @@ function App() {
 
   const [file, setFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState('');
+  const [isFreshCameraCapture, setIsFreshCameraCapture] = useState(false);
+  const [cameraStream, setCameraStream] = useState(null);
+  const [cameraError, setCameraError] = useState('');
   const previewReaderRef = useRef(null);
+  const cameraVideoRef = useRef(null);
   const [analysis, setAnalysis] = useState(null);
   const [recentAnalyses, setRecentAnalyses] = useState([]);
   const [historyLoadedUserId, setHistoryLoadedUserId] = useState(null);
@@ -167,6 +171,12 @@ function App() {
   useEffect(() => () => {
     if (previewReaderRef.current?.readyState === 1) previewReaderRef.current.abort();
   }, []);
+
+  useEffect(() => {
+    if (!cameraStream) return undefined;
+    if (cameraVideoRef.current) cameraVideoRef.current.srcObject = cameraStream;
+    return () => cameraStream.getTracks().forEach((track) => track.stop());
+  }, [cameraStream]);
 
   useEffect(() => {
     const userId = session?.user?.id;
@@ -239,9 +249,10 @@ function App() {
     }
   }
 
-  function chooseFile(nextFile) {
+  function chooseFile(nextFile, wasCapturedInApp = false) {
     setError('');
     setAnalysis(null);
+    setIsFreshCameraCapture(false);
     setReportSubmissionError('');
     setReportSubmissionNotice('');
     setPreviewUrl('');
@@ -264,6 +275,7 @@ function App() {
     }
 
     setFile(nextFile);
+    setIsFreshCameraCapture(wasCapturedInApp);
     const reader = new FileReader();
     previewReaderRef.current = reader;
     reader.onload = () => {
@@ -279,6 +291,61 @@ function App() {
       }
     };
     reader.readAsDataURL(nextFile);
+  }
+
+  async function openCamera() {
+    setCameraError('');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError('Live camera capture requires a supported browser on HTTPS or localhost.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { ideal: 'environment' } },
+      });
+      setCameraStream(stream);
+    } catch (cameraIssue) {
+      setCameraError(
+        cameraIssue.name === 'NotAllowedError'
+          ? 'Camera access was denied. Allow camera access in your browser settings and try again.'
+          : 'Could not open the camera. Check that it is connected and not being used by another app.',
+      );
+    }
+  }
+
+  async function captureCameraPhoto() {
+    const video = cameraVideoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setCameraError('The camera is still starting. Wait a moment and try again.');
+      return;
+    }
+
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(1, 1600 / Math.max(video.videoWidth, video.videoHeight));
+    canvas.width = Math.round(video.videoWidth * scale);
+    canvas.height = Math.round(video.videoHeight * scale);
+    const context = canvas.getContext('2d');
+    if (!context) {
+      setCameraError('This browser could not capture the photo.');
+      return;
+    }
+
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.8));
+    if (!blob) {
+      setCameraError('This browser could not capture the photo.');
+      return;
+    }
+
+    const capturedFile = new File([blob], `cleanloop-${Date.now()}.jpg`, {
+      type: 'image/jpeg',
+      lastModified: Date.now(),
+    });
+    chooseFile(capturedFile, true);
+    setCameraStream(null);
+    setCameraError('');
   }
 
   async function analyzePhoto(event) {
@@ -335,8 +402,10 @@ function App() {
         id: data.analysisId,
         photo_id: data.photoId,
         created_at: new Date().toISOString(),
+        fresh_camera_capture: isFreshCameraCapture,
       });
       setFile(null);
+      setIsFreshCameraCapture(false);
       setRecentAnalyses(await getRecentAnalyses(session.user.id));
       setHistoryLoadedUserId(session.user.id);
       setHistoryError('');
@@ -550,9 +619,8 @@ function App() {
                 id="waste-photo"
                 type="file"
                 accept="image/jpeg,image/png,image/webp"
-                capture="environment"
                 onChange={(event) => { chooseFile(event.target.files?.[0]); event.target.value = ''; }}
-                disabled={isAnalyzing}
+                disabled={isAnalyzing || Boolean(cameraStream)}
               />
               {previewUrl ? (
                 <>
@@ -562,12 +630,35 @@ function App() {
               ) : (
                 <span className="picker-prompt">
                   <span className="camera-icon" aria-hidden="true">+</span>
-                  <strong>Take or choose a photo</strong>
+                  <strong>Choose a photo to analyze</strong>
                   <span>JPEG, PNG, or WebP - up to 10 MB</span>
                 </span>
               )}
             </label>
+            <button
+              className="secondary-button fresh-camera-button"
+              type="button"
+              onClick={openCamera}
+              disabled={isAnalyzing || Boolean(cameraStream)}
+            >
+              Take a fresh photo
+            </button>
+            {cameraStream && (
+              <div className="camera-capture">
+                <video ref={cameraVideoRef} autoPlay muted playsInline aria-label="Live camera preview" />
+                <div className="camera-capture-actions">
+                  <button className="primary-button" type="button" onClick={captureCameraPhoto}>
+                    Capture photo
+                  </button>
+                  <button className="secondary-button" type="button" onClick={() => setCameraStream(null)}>
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+            {cameraError && <p className="error-message" role="alert">{cameraError}</p>}
             {file && <p className="file-name">{file.name} - {(file.size / 1024 / 1024).toFixed(1)} MB</p>}
+            {isFreshCameraCapture && <p className="notice-message" role="status">Captured live with your camera. Analyze this photo to make a recent community report.</p>}
             {error && <p className="error-message" role="alert">{error}</p>}
             <button className="primary-button" type="submit" disabled={!file || isAnalyzing}>
               {isAnalyzing ? <><span className="spinner" /> Analyzing photo...</> : 'Analyze this photo'}
@@ -794,9 +885,10 @@ function AnalysisResult({
       )}
       <p className="disclaimer">Visual estimate only. Confirm the pile in person before making collection or safety decisions.</p>
       {analysis.photo_id && (
+        analysis.fresh_camera_capture ? (
         <form className="report-form" onSubmit={submitReport}>
           <h3>Report this pile to your community</h3>
-          <p>Share its location and waste summary so other signed-in CleanLoop users can see and follow up.</p>
+          <p>Share its readable location and waste summary. Your photo stays private; the report records when it was submitted.</p>
           <label htmlFor={`report-location-${analysis.id}`}>Street, area, community, or nearby landmark</label>
           <input
             id={`report-location-${analysis.id}`}
@@ -861,6 +953,12 @@ function AnalysisResult({
           {reportError && <p className="error-message" role="alert">{reportError}</p>}
           {reportNotice && <p className="notice-message" role="status">{reportNotice}</p>}
         </form>
+        ) : (
+          <div className="report-freshness-note">
+            <h3>Want to report this pile?</h3>
+            <p>This scan used an existing image. Take a fresh photo with the camera above, analyze it, then submit a community report.</p>
+          </div>
+        )
       )}
     </div>
   );
@@ -945,7 +1043,9 @@ function CommunityReports({
                         <p className="report-hazards">Possible hazards: {reportHazards.map(formatCategory).join(', ')}</p>
                       )}
                       <div className="community-report-footer">
-                        <time>{formatDate(report.created_at)}</time>
+                        <time dateTime={report.created_at}>
+                          Reported {formatTimestamp(report.created_at)}
+                        </time>
                         <a href={mapUrl} target="_blank" rel="noreferrer">View location</a>
                         <a href={pickupUrl} target="_blank" rel="noreferrer">Find collection nearby</a>
                         {report.reporter_id === currentUserId && report.status === 'open' && (
@@ -980,6 +1080,14 @@ function formatCategory(value = '') {
 function formatDate(value) {
   if (!value) return '';
   return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(new Date(value));
+}
+
+function formatTimestamp(value) {
+  if (!value) return '';
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  }).format(new Date(value));
 }
 
 export default App;
