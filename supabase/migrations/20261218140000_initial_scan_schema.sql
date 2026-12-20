@@ -34,6 +34,10 @@ create index if not exists analyses_user_created_idx
 alter table public.photos enable row level security;
 alter table public.analyses enable row level security;
 
+grant select on public.photos, public.analyses to authenticated;
+grant select, insert, delete on public.photos to service_role;
+grant select, insert on public.analyses to service_role;
+
 drop policy if exists "Users can read their own photos" on public.photos;
 create policy "Users can read their own photos"
   on public.photos for select

@@ -99,6 +99,7 @@ function App() {
   const [authMode, setAuthMode] = useState('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState('');
   const [notice, setNotice] = useState('');
   const [isAuthenticating, setIsAuthenticating] = useState(false);
@@ -120,6 +121,7 @@ function App() {
   const [reportSubmissionNotice, setReportSubmissionNotice] = useState('');
   const [resolvingReportId, setResolvingReportId] = useState(null);
   const [serviceLocation, setServiceLocation] = useState('');
+  const [serviceCoordinates, setServiceCoordinates] = useState(null);
   const [serviceType, setServiceType] = useState('collection');
   const [locationError, setLocationError] = useState('');
   const isLoadingReports = Boolean(
@@ -305,6 +307,24 @@ function App() {
         body: { photoPath },
       });
 
+      if (functionError?.name === 'FunctionsFetchError') {
+        console.error('Could not reach the analyze-photo Edge Function:', functionError);
+        throw new Error(
+          'Could not reach the analysis service. Confirm analyze-photo is deployed to the Supabase project configured for this app, then try again.',
+        );
+      }
+      if (functionError?.name === 'FunctionsHttpError') {
+        let functionMessage = '';
+        try {
+          const responseBody = await functionError.context.json();
+          if (typeof responseBody?.error === 'string') functionMessage = responseBody.error;
+        } catch (parseError) {
+          console.warn('Could not parse the analyze-photo error response:', parseError);
+        }
+        throw new Error(
+          functionMessage || `The analysis service returned HTTP ${functionError.context.status}. Check its Supabase function logs.`,
+        );
+      }
       if (functionError) throw functionError;
       if (!data?.ok || !data.analysis) {
         throw new Error(data?.error || 'The analysis service returned an invalid response.');
@@ -410,7 +430,8 @@ function App() {
 
     navigator.geolocation.getCurrentPosition(
       ({ coords }) => {
-        setServiceLocation(`${coords.latitude}, ${coords.longitude}`);
+        setServiceCoordinates({ lat: coords.latitude, lng: coords.longitude });
+        setServiceLocation('');
       },
       (locationIssue) => {
         setLocationError(
@@ -423,8 +444,11 @@ function App() {
     );
   }
 
-  const mapsSearchUrl = serviceLocation.trim()
-    ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${SERVICE_SEARCHES[serviceType]} near ${serviceLocation.trim()}`)}`
+  const locationForServiceSearch = serviceCoordinates
+    ? `${serviceCoordinates.lat}, ${serviceCoordinates.lng}`
+    : serviceLocation.trim();
+  const mapsSearchUrl = locationForServiceSearch
+    ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${SERVICE_SEARCHES[serviceType]} near ${locationForServiceSearch}`)}`
     : '';
   const showOsogboRecycler = /\bosogbo\b/i.test(serviceLocation);
 
@@ -463,14 +487,34 @@ function App() {
             <label htmlFor="email">Email</label>
             <input id="email" type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} required />
             <label htmlFor="password">Password</label>
-            <input id="password" type="password" autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'} minLength="6" value={password} onChange={(event) => setPassword(event.target.value)} required />
+            <div className="password-field">
+              <input
+                id="password"
+                type={showPassword ? 'text' : 'password'}
+                autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+                minLength="6"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                required
+              />
+              <button
+                className="password-visibility"
+                type="button"
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                aria-pressed={showPassword}
+                aria-controls="password"
+                onClick={() => setShowPassword((isVisible) => !isVisible)}
+              >
+                {showPassword ? 'Hide' : 'Show'}
+              </button>
+            </div>
             {authError && <p className="error-message" role="alert">{authError}</p>}
             {notice && <p className="notice-message" role="status">{notice}</p>}
             <button className="primary-button" type="submit" disabled={isAuthenticating}>
               {isAuthenticating ? 'Please wait...' : authMode === 'signup' ? 'Create account' : 'Sign in'}
             </button>
           </form>
-          <button className="text-button" type="button" onClick={() => { setAuthMode(authMode === 'signup' ? 'signin' : 'signup'); setAuthError(''); setNotice(''); }}>
+          <button className="text-button" type="button" onClick={() => { setAuthMode(authMode === 'signup' ? 'signin' : 'signup'); setAuthError(''); setNotice(''); setShowPassword(false); }}>
             {authMode === 'signup' ? 'Already have an account? Sign in' : 'New to CleanLoop? Create an account'}
           </button>
         </section>
@@ -576,12 +620,13 @@ function App() {
             </p>
             <div className="provider-controls">
               <label>
-                <span>Your town, area, or coordinates</span>
+                <span>Your town, area, or nearby landmark</span>
                 <input
                   type="text"
                   value={serviceLocation}
                   onChange={(event) => {
                     setServiceLocation(event.target.value);
+                    setServiceCoordinates(null);
                     setLocationError('');
                   }}
                   placeholder="e.g. Osogbo, Osun"
@@ -600,6 +645,15 @@ function App() {
               <button className="secondary-button" type="button" onClick={useCurrentLocation}>
                 Use my location
               </button>
+              {serviceCoordinates && (
+                <button
+                  className="secondary-button"
+                  type="button"
+                  onClick={() => setServiceCoordinates(null)}
+                >
+                  Clear GPS location
+                </button>
+              )}
               <button
                 className="primary-button provider-search-button"
                 type="button"
@@ -609,6 +663,11 @@ function App() {
                 Search Google Maps
               </button>
             </div>
+            {serviceCoordinates && (
+              <p className="notice-message" role="status">
+                Your device location is ready for this Maps search; coordinates are not shown in the location field.
+              </p>
+            )}
             {locationError && <p className="error-message" role="alert">{locationError}</p>}
 
             {showOsogboRecycler && (
@@ -678,12 +737,10 @@ function AnalysisResult({
 
     navigator.geolocation.getCurrentPosition(
       ({ coords: currentCoordinates }) => {
-        const nextCoordinates = {
+        setCoordinates({
           lat: currentCoordinates.latitude,
           lng: currentCoordinates.longitude,
-        };
-        setCoordinates(nextCoordinates);
-        setLocationLabel(`${nextCoordinates.lat.toFixed(5)}, ${nextCoordinates.lng.toFixed(5)}`);
+        });
       },
       () => setReportLocationError('Could not access your location. Enter your street or area instead.'),
       { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 },
@@ -740,16 +797,15 @@ function AnalysisResult({
         <form className="report-form" onSubmit={submitReport}>
           <h3>Report this pile to your community</h3>
           <p>Share its location and waste summary so other signed-in CleanLoop users can see and follow up.</p>
-          <label htmlFor={`report-location-${analysis.id}`}>Street, area, community, or GPS coordinates</label>
+          <label htmlFor={`report-location-${analysis.id}`}>Street, area, community, or nearby landmark</label>
           <input
             id={`report-location-${analysis.id}`}
             value={locationLabel}
             onChange={(event) => {
               setLocationLabel(event.target.value);
-              setCoordinates(null);
               setReportLocationError('');
             }}
-            placeholder="e.g. Oke-Fia, Osogbo"
+            placeholder="e.g. Oke-Fia, near the central market"
             minLength={2}
             maxLength={160}
             required
@@ -773,8 +829,18 @@ function AnalysisResult({
               onClick={useLocationForReport}
               disabled={isSubmittingReport || alreadyReported}
             >
-              Attach my location
+              {coordinates ? 'Update GPS pin' : 'Use GPS for map pin'}
             </button>
+            {coordinates && (
+              <button
+                className="secondary-button"
+                type="button"
+                onClick={() => setCoordinates(null)}
+                disabled={isSubmittingReport || alreadyReported}
+              >
+                Remove GPS pin
+              </button>
+            )}
             <button
               className="primary-button"
               type="submit"
@@ -783,7 +849,14 @@ function AnalysisResult({
               {isSubmittingReport ? 'Sharing report...' : alreadyReported ? 'Already reported' : 'Share community report'}
             </button>
           </div>
-          <p className="report-privacy-note">Your report shares the entered area or GPS coordinates and AI summary. The photo itself stays private.</p>
+          {coordinates && (
+            <p className="notice-message" role="status">
+              GPS pin attached. Add a street, area, or nearby landmark above so people can recognize the location.
+            </p>
+          )}
+          <p className="report-privacy-note">
+            Reports show the place name you enter, not raw coordinates. If you attach GPS, its precise map pin is shared with signed-in users. The photo stays private.
+          </p>
           {reportLocationError && <p className="error-message" role="alert">{reportLocationError}</p>}
           {reportError && <p className="error-message" role="alert">{reportError}</p>}
           {reportNotice && <p className="notice-message" role="status">{reportNotice}</p>}
