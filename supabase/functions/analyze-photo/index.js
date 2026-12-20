@@ -19,11 +19,6 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-function clampNumber(value, min, max) {
-  const number = Number(value);
-  return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : null;
-}
-
 function toBase64(buffer) {
   const bytes = new Uint8Array(buffer);
   let binary = '';
@@ -66,32 +61,25 @@ Deno.serve(async (request) => {
   if (authError || !userData.user) return jsonResponse({ ok: false, error: 'Your session is invalid. Sign in again.' }, 401);
   const user = userData.user;
 
-  let input;
+  const contentType = request.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+  if (!IMAGE_TYPES.has(contentType)) {
+    return jsonResponse({ ok: false, error: 'Photo must be JPEG, PNG, or WebP.' }, 415);
+  }
+
+  const declaredSize = Number(request.headers.get('Content-Length'));
+  if (Number.isFinite(declaredSize) && declaredSize > MAX_IMAGE_SIZE) {
+    return jsonResponse({ ok: false, error: 'Photo must be no larger than 10 MB.' }, 413);
+  }
+
+  let image;
   try {
-    input = await request.json();
+    image = await request.blob();
   } catch {
-    return jsonResponse({ ok: false, error: 'Request body must be valid JSON.' }, 400);
+    return jsonResponse({ ok: false, error: 'Could not read the photo.' }, 400);
   }
 
-  const { photoPath, lat, lng } = input || {};
-  const pathParts = typeof photoPath === 'string' ? photoPath.split('/') : [];
-  if (
-    pathParts.length !== 2
-    || pathParts[0] !== user.id
-    || !/^[A-Za-z0-9._-]+$/.test(pathParts[1])
-    || pathParts[1].includes('..')
-  ) {
-    return jsonResponse({ ok: false, error: 'Photo path must point to a file in your own storage folder.' }, 403);
-  }
-
-  const adminDownload = await admin.storage.from('photos').download(photoPath);
-  if (adminDownload.error || !adminDownload.data) {
-    return jsonResponse({ ok: false, error: 'Could not retrieve the uploaded photo.' }, 404);
-  }
-  const image = adminDownload.data;
-  if (!IMAGE_TYPES.has(image.type) || image.size > MAX_IMAGE_SIZE) {
-    await removeUploadedPhoto(admin, photoPath);
-    return jsonResponse({ ok: false, error: 'Photo must be JPEG, PNG, or WebP and no larger than 10 MB.' }, 415);
+  if (!image.size || image.size > MAX_IMAGE_SIZE) {
+    return jsonResponse({ ok: false, error: 'Photo must be non-empty and no larger than 10 MB.' }, 413);
   }
 
   let geminiResponse;
@@ -105,7 +93,7 @@ Deno.serve(async (request) => {
           contents: [{
             parts: [
               { text: PROMPT },
-              { inline_data: { mime_type: image.type, data: toBase64(await image.arrayBuffer()) } },
+              { inline_data: { mime_type: contentType, data: toBase64(await image.arrayBuffer()) } },
             ],
           }],
           generationConfig: {
@@ -128,30 +116,46 @@ Deno.serve(async (request) => {
   }
 
   let providerResponse;
-  let analysis;
+  let normalizedAnalysis;
   try {
     providerResponse = await geminiResponse.json();
     const text = providerResponse?.candidates?.[0]?.content?.parts
       ?.find((part) => typeof part.text === 'string')?.text;
     if (!text) throw new Error('The analysis provider returned no text.');
-    analysis = normalizeAnalysis(JSON.parse(text));
+    normalizedAnalysis = normalizeAnalysis(JSON.parse(text));
   } catch (error) {
     console.error('Gemini returned an invalid analysis:', error);
     return jsonResponse({ ok: false, error: 'The analysis provider returned an invalid result. Please try another photo.' }, 502);
   }
 
-  const parsedLat = clampNumber(lat, -90, 90);
-  const parsedLng = clampNumber(lng, -180, 180);
+  if (!normalizedAnalysis.is_waste || normalizedAnalysis.confidence < 0.5 || !normalizedAnalysis.composition.length) {
+    return jsonResponse({
+      ok: false,
+      error: 'This photo does not clearly show waste. Try a clear, well-lit photo of a waste pile.',
+    }, 422);
+  }
+
+  const analysis = { ...normalizedAnalysis };
+  delete analysis.is_waste;
+  const extension = contentType === 'image/jpeg' ? 'jpg' : contentType.split('/')[1];
+  const photoPath = `${user.id}/${crypto.randomUUID()}.${extension}`;
   const hash = await crypto.subtle.digest('SHA-256', await image.arrayBuffer());
   const sha256 = [...new Uint8Array(hash)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+
+  const { error: storageError } = await admin.storage
+    .from('photos')
+    .upload(photoPath, image, { contentType, upsert: false });
+
+  if (storageError) {
+    console.error('Could not store confirmed waste photo:', storageError);
+    return jsonResponse({ ok: false, error: 'Could not save this scan. Please try again.' }, 500);
+  }
 
   const { data: photo, error: photoError } = await admin
     .from('photos')
     .insert({
       user_id: user.id,
       storage_path: photoPath,
-      lat: parsedLat,
-      lng: parsedLng,
       sha256,
     })
     .select('id')
@@ -159,6 +163,7 @@ Deno.serve(async (request) => {
 
   if (photoError) {
     console.error('Could not save photo metadata:', photoError);
+    await removeUploadedPhoto(admin, photoPath);
     return jsonResponse({ ok: false, error: 'Could not save this scan. Please try again.' }, 500);
   }
 

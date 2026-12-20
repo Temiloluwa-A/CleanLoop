@@ -49,12 +49,34 @@ async function getRecentAnalyses(userId) {
 async function getCommunityReports() {
   const { data, error } = await supabase
     .from('waste_reports')
-    .select('id, reporter_id, analysis_id, category, summary, hazards, state, location_label, lat, lng, status, created_at, resolved_at')
+    .select('id, reporter_id, analysis_id, category, summary, hazards, state, location_label, lat, lng, status, created_at, resolved_at, pickup_pool_enabled')
     .order('created_at', { ascending: false })
     .limit(30);
 
   if (error) throw error;
-  return data || [];
+  const reports = data || [];
+  const poolReportIds = reports
+    .filter((report) => report.pickup_pool_enabled && report.status === 'open')
+    .map((report) => report.id);
+  if (!poolReportIds.length) return reports;
+
+  const { data: poolSummary, error: poolError } = await supabase.rpc(
+    'get_pickup_pool_summary',
+    { report_ids: poolReportIds },
+  );
+  if (poolError) throw poolError;
+
+  const poolByReportId = new Map(
+    (poolSummary || []).map((pool) => [pool.report_id, pool]),
+  );
+  return reports.map((report) => {
+    const pool = poolByReportId.get(report.id);
+    return {
+      ...report,
+      pickup_member_count: Number(pool?.member_count || 0),
+      is_pickup_pool_member: Boolean(pool?.joined),
+    };
+  });
 }
 
 function compressImage(file) {
@@ -124,6 +146,7 @@ function App() {
   const [reportSubmissionError, setReportSubmissionError] = useState('');
   const [reportSubmissionNotice, setReportSubmissionNotice] = useState('');
   const [resolvingReportId, setResolvingReportId] = useState(null);
+  const [pickupPoolActionReportId, setPickupPoolActionReportId] = useState(null);
   const [serviceLocation, setServiceLocation] = useState('');
   const [serviceCoordinates, setServiceCoordinates] = useState(null);
   const [serviceType, setServiceType] = useState('collection');
@@ -360,18 +383,8 @@ function App() {
 
     try {
       const compressedPhoto = await compressImage(file);
-      const photoPath = `${session.user.id}/${crypto.randomUUID()}.jpg`;
-      const { error: uploadError } = await supabase.storage
-        .from('photos')
-        .upload(photoPath, compressedPhoto, {
-          contentType: 'image/jpeg',
-          upsert: false,
-        });
-
-      if (uploadError) throw uploadError;
-
       const { data, error: functionError } = await supabase.functions.invoke('analyze-photo', {
-        body: { photoPath },
+        body: compressedPhoto,
       });
 
       if (functionError?.name === 'FunctionsFetchError') {
@@ -426,7 +439,14 @@ function App() {
     setHistoryLoadedUserId(null);
   }
 
-  async function submitWasteReport({ analysis: reportedAnalysis, locationLabel, state, lat, lng }) {
+  async function submitWasteReport({
+    analysis: reportedAnalysis,
+    locationLabel,
+    state,
+    lat,
+    lng,
+    pickupPoolEnabled,
+  }) {
     if (!session?.user?.id || !reportedAnalysis?.id || !reportedAnalysis.photo_id) {
       throw new Error('Analyze a photo before reporting it to the community.');
     }
@@ -449,11 +469,14 @@ function App() {
           location_label: locationLabel,
           lat,
           lng,
+          pickup_pool_enabled: pickupPoolEnabled,
         });
 
       if (insertError) throw insertError;
       reportSaved = true;
-      setReportSubmissionNotice('Your report is now visible on the community board.');
+      setReportSubmissionNotice(pickupPoolEnabled
+        ? 'Your report is live and you have joined its pickup pool. Other community members can join too.'
+        : 'Your report is now visible on the community board.');
     } catch (submitError) {
       setReportSubmissionError(submitError.message || 'Could not submit this community report.');
     } finally {
@@ -490,8 +513,52 @@ function App() {
     }
   }
 
+  async function togglePickupPool(reportId, isMember) {
+    setPickupPoolActionReportId(reportId);
+    setCommunityReportsError('');
+    try {
+      const membership = supabase.from('pickup_pool_members');
+      const result = isMember
+        ? await membership.delete().eq('report_id', reportId).eq('user_id', session.user.id)
+        : await membership.insert({ report_id: reportId, user_id: session.user.id });
+
+      if (result.error && result.error.code !== '23505') throw result.error;
+      setCommunityReports(await getCommunityReports());
+    } catch (poolError) {
+      setCommunityReportsError(poolError.message || 'Could not update your pickup-pool membership.');
+    } finally {
+      setPickupPoolActionReportId(null);
+    }
+  }
+
+  async function enablePickupPool(reportId) {
+    setPickupPoolActionReportId(reportId);
+    setCommunityReportsError('');
+    try {
+      const { error: updateError } = await supabase
+        .from('waste_reports')
+        .update({ pickup_pool_enabled: true })
+        .eq('id', reportId)
+        .eq('reporter_id', session.user.id)
+        .eq('status', 'open')
+        .select('id')
+        .single();
+
+      if (updateError) throw updateError;
+      setCommunityReports(await getCommunityReports());
+    } catch (poolError) {
+      setCommunityReportsError(poolError.message || 'Could not open a pickup pool for this report.');
+    } finally {
+      setPickupPoolActionReportId(null);
+    }
+  }
+
   function useCurrentLocation() {
     setLocationError('');
+    if (!window.isSecureContext) {
+      setLocationError('GPS requires a secure HTTPS page. Enter your town or area instead.');
+      return;
+    }
     if (!navigator.geolocation) {
       setLocationError('Location access is not available in this browser. Enter your town or area instead.');
       return;
@@ -506,7 +573,9 @@ function App() {
         setLocationError(
           locationIssue.code === 1
             ? 'Location permission was denied. Enter your town or area instead.'
-            : 'Could not get your location. Enter your town or area instead.',
+            : locationIssue.code === 3
+              ? 'The location request timed out. Try again or enter your town or area.'
+              : 'Your device could not determine a location. Enter your town or area instead.',
         );
       },
       { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 },
@@ -663,7 +732,7 @@ function App() {
             <button className="primary-button" type="submit" disabled={!file || isAnalyzing}>
               {isAnalyzing ? <><span className="spinner" /> Analyzing photo...</> : 'Analyze this photo'}
             </button>
-            <p className="privacy-note">Your photo is stored privately with your account.</p>
+            <p className="privacy-note">Only accepted waste scans are stored privately with your account. Rejected photos are not saved.</p>
           </form>
 
           <section className="result-card" aria-live="polite" aria-label="Photo analysis">
@@ -676,6 +745,7 @@ function App() {
                 alreadyReported={communityReports.some((report) => report.analysis_id === analysis.id)}
                 reportError={reportSubmissionError}
                 reportNotice={reportSubmissionNotice}
+                onScrollToCommunity={() => document.querySelector('.community-section')?.scrollIntoView({ behavior: 'smooth' })}
               />
             ) : (
               <div className="empty-result">
@@ -695,6 +765,9 @@ function App() {
           error={communityReportsError}
           resolvingReportId={resolvingReportId}
           onResolve={markReportResolved}
+          pickupPoolActionReportId={pickupPoolActionReportId}
+          onTogglePickupPool={togglePickupPool}
+          onEnablePickupPool={enablePickupPool}
         />
 
         <section className="provider-section" aria-labelledby="provider-title">
@@ -720,7 +793,7 @@ function App() {
                     setServiceCoordinates(null);
                     setLocationError('');
                   }}
-                  placeholder="e.g. Osogbo, Osun"
+                  placeholder="e.g. Ikeja, Lagos"
                 />
               </label>
               <label>
@@ -810,17 +883,24 @@ function AnalysisResult({
   alreadyReported,
   reportError,
   reportNotice,
+  onScrollToCommunity,
 }) {
   const [locationLabel, setLocationLabel] = useState('');
   const [reportState, setReportState] = useState('');
   const [coordinates, setCoordinates] = useState(null);
   const [reportLocationError, setReportLocationError] = useState('');
+  const [pickupPoolEnabled, setPickupPoolEnabled] = useState(false);
+  const reportFormRef = useRef(null);
   const composition = Array.isArray(analysis.composition) ? analysis.composition : [];
   const hazards = Array.isArray(analysis.hazards) ? analysis.hazards.filter((hazard) => hazard !== 'none') : [];
   const actions = Array.isArray(analysis.recommended_actions) ? analysis.recommended_actions : [];
 
   function useLocationForReport() {
     setReportLocationError('');
+    if (!window.isSecureContext) {
+      setReportLocationError('GPS requires a secure HTTPS page. Enter your street or area instead.');
+      return;
+    }
     if (!navigator.geolocation) {
       setReportLocationError('Location access is unavailable. Enter your street or area instead.');
       return;
@@ -833,9 +913,25 @@ function AnalysisResult({
           lng: currentCoordinates.longitude,
         });
       },
-      () => setReportLocationError('Could not access your location. Enter your street or area instead.'),
+      (locationIssue) => setReportLocationError(
+        locationIssue.code === 1
+          ? 'Location permission was denied. Allow it in your browser settings or enter your street or area.'
+          : locationIssue.code === 3
+            ? 'The location request timed out. Try again or enter your street or area.'
+            : 'Your device could not determine a location. Enter your street or area instead.',
+      ),
       { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 },
     );
+  }
+
+  function openPickupPoolFlow() {
+    if (alreadyReported) {
+      onScrollToCommunity();
+      return;
+    }
+    if (!analysis.fresh_camera_capture) return;
+    setPickupPoolEnabled(true);
+    reportFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 
   function submitReport(event) {
@@ -846,6 +942,7 @@ function AnalysisResult({
       state: reportState,
       lat: coordinates?.lat ?? null,
       lng: coordinates?.lng ?? null,
+      pickupPoolEnabled,
     });
   }
 
@@ -853,10 +950,11 @@ function AnalysisResult({
     <div className="analysis-content">
       <div className="result-heading">
         <div><p className="eyebrow">SCAN COMPLETE</p><h2>What we can see</h2></div>
-        <span className="confidence-pill">{Math.round((analysis.confidence || 0) * 100)}% confidence</span>
+        <span className="confidence-pill">{Math.round((analysis.confidence || 0) * 100)}% model confidence</span>
       </div>
       <p className="analysis-summary">{analysis.summary}</p>
       <p className="volume-estimate"><strong>{analysis.volume_rice_bags}</strong> rice-bag estimate <span>about {analysis.volume_rice_bags * 40} L</span></p>
+      <p className="estimate-method-note">Materials are estimated by visible share of the pile. Volume is compared with an approximately 40 L rice bag; neither value is physically measured.</p>
 
       <h3>Material estimate</h3>
       {composition.length ? (
@@ -880,13 +978,23 @@ function AnalysisResult({
       {actions.length > 0 && (
         <div className="action-suggestions">
           <h3>Suggested next steps</h3>
-          <ul>{actions.map((action) => <li key={action}>{ACTION_LABELS[action] || formatCategory(action)}</li>)}</ul>
+          <ul>{actions.map((action) => (
+            <li key={action}>
+              {action === 'pool_pickup'
+                ? alreadyReported
+                  ? <button className="pickup-action-button" type="button" onClick={onScrollToCommunity}>View its pickup pool</button>
+                  : analysis.fresh_camera_capture
+                    ? <button className="pickup-action-button" type="button" onClick={openPickupPoolFlow}>Join a pickup pool</button>
+                    : <span>Take a fresh camera photo and share a report to start a pickup pool.</span>
+                : ACTION_LABELS[action] || formatCategory(action)}
+            </li>
+          ))}</ul>
         </div>
       )}
       <p className="disclaimer">Visual estimate only. Confirm the pile in person before making collection or safety decisions.</p>
       {analysis.photo_id && (
         analysis.fresh_camera_capture ? (
-        <form className="report-form" onSubmit={submitReport}>
+        <form className="report-form" ref={reportFormRef} onSubmit={submitReport}>
           <h3>Report this pile to your community</h3>
           <p>Share its readable location and waste summary. Your photo stays private; the report records when it was submitted.</p>
           <label htmlFor={`report-location-${analysis.id}`}>Street, area, community, or nearby landmark</label>
@@ -914,6 +1022,19 @@ function AnalysisResult({
             <option value="">Select a state or territory</option>
             {NIGERIAN_STATES.map((state) => <option key={state} value={state}>{state}</option>)}
           </select>
+          <label className="pickup-pool-option" htmlFor={`pickup-pool-${analysis.id}`}>
+            <input
+              id={`pickup-pool-${analysis.id}`}
+              type="checkbox"
+              checked={pickupPoolEnabled}
+              onChange={(event) => setPickupPoolEnabled(event.target.checked)}
+              disabled={isSubmittingReport || alreadyReported}
+            />
+            <span>
+              <strong>Start a pickup pool for this report</strong>
+              <small>Other signed-in community members can join. This coordinates interest but does not book a collection provider.</small>
+            </span>
+          </label>
           <div className="report-actions">
             <button
               className="secondary-button"
@@ -971,6 +1092,9 @@ function CommunityReports({
   error,
   resolvingReportId,
   onResolve,
+  pickupPoolActionReportId,
+  onTogglePickupPool,
+  onEnablePickupPool,
 }) {
   const [areaFilter, setAreaFilter] = useState('');
   const [stateFilter, setStateFilter] = useState('');
@@ -994,7 +1118,8 @@ function CommunityReports({
       <div className="community-card">
         <p className="provider-copy">
           Reports are shared with signed-in CleanLoop users. The original photo remains private;
-          area, AI summary, and any attached coordinates appear here.
+          area, AI summary, and any attached coordinates appear here. A pickup pool lets members
+          coordinate interest around one report; it does not book or notify a collector.
         </p>
         <div className="report-filters">
           <label className="report-filter">
@@ -1048,6 +1173,35 @@ function CommunityReports({
                         </time>
                         <a href={mapUrl} target="_blank" rel="noreferrer">View location</a>
                         <a href={pickupUrl} target="_blank" rel="noreferrer">Find collection nearby</a>
+                        {report.pickup_pool_enabled && report.status === 'open' && (
+                          <div className="pickup-pool-controls">
+                            <span>{report.pickup_member_count} {report.pickup_member_count === 1 ? 'person' : 'people'} in this pool</span>
+                            <button
+                              className="secondary-button"
+                              type="button"
+                              onClick={() => onTogglePickupPool(report.id, report.is_pickup_pool_member)}
+                              disabled={pickupPoolActionReportId === report.id}
+                            >
+                              {pickupPoolActionReportId === report.id
+                                ? 'Updating...'
+                                : report.is_pickup_pool_member
+                                  ? 'Leave pickup pool'
+                                  : 'Join pickup pool'}
+                            </button>
+                          </div>
+                        )}
+                        {!report.pickup_pool_enabled
+                          && report.reporter_id === currentUserId
+                          && report.status === 'open' && (
+                            <button
+                              className="secondary-button"
+                              type="button"
+                              onClick={() => onEnablePickupPool(report.id)}
+                              disabled={pickupPoolActionReportId === report.id}
+                            >
+                              {pickupPoolActionReportId === report.id ? 'Opening...' : 'Start pickup pool'}
+                            </button>
+                          )}
                         {report.reporter_id === currentUserId && report.status === 'open' && (
                           <button
                             className="text-button"

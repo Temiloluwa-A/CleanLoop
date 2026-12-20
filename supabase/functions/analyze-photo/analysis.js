@@ -54,14 +54,15 @@ export function normalizeAnalysis(raw) {
     throw new Error('The analysis provider returned invalid JSON.');
   }
 
+  if (typeof raw.is_waste !== 'boolean') {
+    throw new Error('The analysis provider returned an invalid waste classification.');
+  }
+
   const confidence = clampNumber(raw.confidence, 0, 1);
   if (confidence === null) throw new Error('The analysis provider returned an invalid confidence score.');
   if (!CATEGORIES.has(raw.category)) throw new Error('The analysis provider returned an invalid category.');
 
   const composition = normalizeComposition(raw.composition);
-  if (!composition.length && confidence >= 0.5) {
-    throw new Error('The analysis provider returned no material estimates for a confident result.');
-  }
 
   const inputHazards = Array.isArray(raw.hazards) ? raw.hazards.filter((value) => HAZARDS.has(value)) : [];
   const hazards = inputHazards.includes('none')
@@ -78,6 +79,7 @@ export function normalizeAnalysis(raw) {
   }
 
   return {
+    is_waste: raw.is_waste,
     category: raw.category,
     composition,
     volume_rice_bags: Math.round(volume * 100) / 100,

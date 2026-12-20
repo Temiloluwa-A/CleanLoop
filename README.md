@@ -7,9 +7,11 @@ households and communities in Nigeria.
 ## What is in the app
 
 - Email and password sign-up and sign-in with Supabase Auth.
-- Photo capture or upload, image validation, compression, and private Supabase
-  Storage. Existing images can be analyzed, but a community report requires a
-  new live camera capture.
+- Photo capture or upload, image validation, and compression. The image is
+  analyzed before it is stored; rejected or unclear photos are not uploaded to
+  Storage or written to the scan tables. Accepted waste scans are kept in
+  private Supabase Storage. A community report requires a new live camera
+  capture.
 - Gemini photo analysis through the `analyze-photo` Supabase Edge Function.
   Results include visible materials, an approximate volume, confidence,
   possible hazards, safety notes, and suggested next steps.
@@ -17,6 +19,10 @@ households and communities in Nigeria.
   entered by the user, and the analysis summary. Users can filter reports by
   state and area; the report owner can mark a report as handled. The board
   shows when a report was submitted, but never displays its private photo.
+- Optional pickup pools on community reports. The person who opens a pool joins
+  automatically; signed-in users can join or leave, and the board shows the
+  member count without exposing member identities. A pool coordinates interest
+  around one report; it does not dispatch a collector or guarantee pickup.
 - Fresh-report checks: the report form only accepts scans captured through the
   in-app camera, and the database rejects scans older than 24 hours. This helps
   discourage stale reports but is not forensic proof of when waste was present.
@@ -31,9 +37,10 @@ households and communities in Nigeria.
 
 ## Project status and demo checks
 
-The photo-analysis function is deployed, and the photo scan has been tested
-against the live Supabase project. Before recording a demo, verify the full
-community-report flow in that project:
+The photo-analysis function has previously been deployed and tested against
+the live Supabase project. Deploy the current function code and apply the
+pickup-pool migration before testing the latest flows. Before recording a
+demo, verify:
 
 1. Sign in, choose **Take a fresh photo**, allow camera access, capture the
    waste, and analyze it.
@@ -41,14 +48,16 @@ community-report flow in that project:
    pin only if it is appropriate to share the precise map location.
 3. Confirm the report appears on the board with the readable location label and
    server-recorded submission time. Confirm the photo itself is not displayed.
-4. Open its map link and nearby-service search.
-5. Mark your report as handled and confirm its status changes.
-6. Check the same flow on a phone-sized screen and confirm sign-in, scan, and
+4. Open a pickup pool, confirm the reporter is counted, and join or leave it
+   from another signed-in account.
+5. Open its map link and nearby-service search.
+6. Mark your report as handled and confirm its status changes.
+7. Check the same flow on a phone-sized screen and confirm sign-in, scan, and
    report controls remain usable.
 
-There is no in-app waste pickup dispatch or verified nationwide provider
-directory yet. Maps opens an external search so users can contact providers
-directly.
+Pickup pools show community interest only; no collection provider is notified
+and no pickup is scheduled. There is no verified nationwide provider directory.
+Maps opens an external search so users can contact providers directly.
 
 ## Technology
 
@@ -86,6 +95,7 @@ For a new project, run these SQL files in order in the Supabase SQL Editor:
 3. `supabase/migrations/20261219224000_grant_authenticated_scan_reads.sql`
 4. `supabase/migrations/20261220102500_grant_edge_function_scan_access.sql`
 5. `supabase/migrations/20261220125700_require_recent_report_scans.sql`
+6. `supabase/migrations/20261220134000_pickup_pool_members.sql`
 
 The migrations create the scan and report tables, private photo bucket and
 policies, and the required table permissions. Do not rerun them if they have
@@ -111,11 +121,20 @@ environment values. Do not copy service-role credentials into the browser.
 
 ## Analysis limits
 
-The analysis is a visual estimate, not an on-site inspection. Confirm the
-materials, volume, and hazards before making safety or collection decisions.
-The latest prompt spike returned usable responses for 16 of 19 photos; three
-requests failed with Gemini HTTP 503 availability errors. This measures
-response availability, not analysis accuracy.
+The model estimates material percentages from visible portions of the pile,
+then the function normalizes those percentages to total 100. Volume is a visual
+comparison against an approximately 40-litre rice bag; it is not measured from
+the image or calibrated to a known object. Confidence is the model's own score,
+not a validated probability. Hazards are reported only when visually
+supported. A scan is saved only when the model classifies it as waste, gives a
+confidence score of at least 0.5, and returns at least one material estimate.
+This filter can still make mistakes, so confirm materials, volume, and hazards
+in person before making safety or collection decisions.
+
+GPS pins require an HTTPS page (or localhost) and browser location permission.
+If a pin is unavailable, users can enter a town, area, or nearby landmark
+instead. The service search uses Google Maps and the example location is Ikeja,
+Lagos.
 
 ## Quality checks
 

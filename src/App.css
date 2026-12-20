@@ -452,9 +452,33 @@
   font-size: 11px;
 }
 
+.pickup-action-button {
+  padding: 0;
+  border: 0;
+  color: #35654a;
+  background: transparent;
+  font: inherit;
+  font-weight: 700;
+  text-align: left;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.pickup-action-button:focus-visible {
+  outline: 2px solid #35654a;
+  outline-offset: 3px;
+}
+
 .disclaimer {
   margin: 18px 0 0;
   color: #939b91;
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.estimate-method-note {
+  margin: 7px 0 0;
+  color: #879188;
   font-size: 10px;
   line-height: 1.5;
 }
@@ -498,6 +522,38 @@
   color: #263b2e;
   background: #fff;
   font: inherit;
+}
+
+.report-form .pickup-pool-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px;
+  border: 1px solid #e3e9de;
+  border-radius: 8px;
+  background: #fff;
+  cursor: pointer;
+}
+
+.report-form .pickup-pool-option input {
+  width: 16px;
+  height: 16px;
+  min-height: 16px;
+  margin: 2px 0 0;
+  padding: 0;
+  flex: 0 0 auto;
+}
+
+.pickup-pool-option span {
+  display: grid;
+  gap: 4px;
+}
+
+.pickup-pool-option small {
+  color: #718078;
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 1.5;
 }
 
 .report-actions {
@@ -615,6 +671,24 @@
 .community-report-footer a {
   color: #35654a;
   font-weight: 700;
+}
+
+.pickup-pool-controls {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+
+.pickup-pool-controls > span {
+  color: #68756d;
+  font-size: 10px;
+}
+
+.pickup-pool-controls .secondary-button {
+  min-height: 34px;
+  padding: 7px 10px;
+  font-size: 10px;
 }
 
 .community-report-footer .text-button {
